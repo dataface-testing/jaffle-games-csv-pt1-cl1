@@ -1,0 +1,120 @@
+title: "Jaffle Games: Leadership Overview"
+text: |
+  Data from 2025-08-01 to early August 2026 (August is a partial month). Net revenue is gross
+  less storefront fees, with refunds and chargebacks subtracted. Months are UTC.
+source: jaffle
+queries:
+  net_by_title:
+    formats: {net_revenue: currency_whole}
+    sql: |
+      WITH tx AS (
+        SELECT *, date_trunc('month', (transaction_at::timestamp AT TIME ZONE 'America/New_York') AT TIME ZONE 'UTC') AS month,
+          CASE WHEN transaction_type IN ('refund','chargeback') THEN -1 ELSE 1 END
+            * (gross_amount_usd - platform_fee_usd) AS net
+        FROM transactions)
+      SELECT strftime(month, '%Y-%m') AS month, title_name AS title, round(sum(net), 2) AS net_revenue
+      FROM tx JOIN titles USING (title_id) GROUP BY ALL ORDER BY 1, 2
+  mau:
+    sql: |
+      SELECT strftime(session_start_at::timestamp, '%Y-%m') AS month, title_name AS title,
+        count(DISTINCT player_id) AS players
+      FROM play_sessions JOIN titles USING (title_id) GROUP BY ALL ORDER BY 1, 2
+  stream:
+    formats: {net_revenue: currency_whole}
+    sql: |
+      WITH tx AS (
+        SELECT t.*, CASE t.transaction_type WHEN 'iap' THEN 'IAP' WHEN 'season_pass' THEN 'Season pass'
+            WHEN 'premium_purchase' THEN 'Premium' WHEN 'dlc' THEN 'DLC'
+            ELSE CASE k.sku_category WHEN 'battle_pass' THEN 'Season pass' WHEN 'expansion' THEN 'DLC'
+              WHEN 'cosmetic' THEN 'IAP' WHEN 'currency_pack' THEN 'IAP' ELSE 'Premium' END END AS stream,
+          CASE WHEN t.transaction_type IN ('refund','chargeback') THEN -1 ELSE 1 END
+            * (t.gross_amount_usd - t.platform_fee_usd) AS net
+        FROM transactions t LEFT JOIN skus k USING (sku_id))
+      SELECT strftime((transaction_at::timestamp AT TIME ZONE 'America/New_York') AT TIME ZONE 'UTC', '%Y-%m') AS month,
+        stream, round(sum(net), 2) AS net_revenue
+      FROM tx GROUP BY ALL ORDER BY 1, 2
+  payers:
+    formats: {share: percent_whole}
+    sql: |
+      WITH p AS (
+        SELECT player_id, sum(gross_amount_usd) AS spend FROM transactions
+        WHERE transaction_type = 'iap' GROUP BY 1),
+      r AS (SELECT spend, ntile(10) OVER (ORDER BY spend DESC, player_id) AS decile FROM p)
+      SELECT decile, 'Top ' || (decile * 10) || '%' AS payer_group,
+        sum(sum(spend)) OVER (ORDER BY decile) / sum(sum(spend)) OVER () AS share
+      FROM r GROUP BY decile ORDER BY decile
+  retention:
+    formats: {retained_30d: percent_whole}
+    sql: |
+      WITH pl AS (
+        SELECT player_id, registered_at::timestamp AS reg,
+          replace(lower(trim(acquisition_channel)), ' ', '_') AS channel FROM players),
+      f AS (
+        SELECT channel, EXISTS (SELECT 1 FROM play_sessions s WHERE s.player_id = pl.player_id
+          AND s.session_start_at::timestamp >= pl.reg + INTERVAL 30 DAY) AS kept
+        FROM pl WHERE reg <= TIMESTAMP '2026-08-05' - INTERVAL 30 DAY)
+      SELECT channel, count(*) AS players, avg(kept::int) AS retained_30d FROM f GROUP BY 1 ORDER BY 3 DESC
+  releases:
+    formats: {crash_rate: percent}
+    sql: |
+      WITH s AS (SELECT DISTINCT * FROM play_sessions)
+      SELECT title_name AS title, r.app_version AS version, strftime(r.released_at::timestamp, '%Y-%m-%d') AS released,
+        release_type AS type, count(s.session_id) AS sessions_14d,
+        count(DISTINCT s.player_id) AS players_14d,
+        avg(s.crashed_flag::int) AS crash_rate,
+        round(median(s.duration_seconds) / 60, 1) AS median_minutes
+      FROM releases r JOIN titles USING (title_id)
+      LEFT JOIN s ON s.title_id = r.title_id AND s.session_start_at::timestamp >= r.released_at::timestamp
+        AND s.session_start_at::timestamp < r.released_at::timestamp + INTERVAL 14 DAY
+      GROUP BY ALL ORDER BY released DESC
+charts:
+  mau_chart:
+    query: mau
+    type: line
+    title: Monthly Active Players by Title
+    x: month
+    y: players
+    color: title
+    style: {key: {type: legend}}
+  title_revenue:
+    query: net_by_title
+    type: bar
+    title: Net Revenue by Title
+    x: month
+    y: net_revenue
+    color: title
+  stream_chart:
+    query: stream
+    type: bar
+    title: Net Revenue by Stream
+    x: month
+    y: net_revenue
+    color: stream
+  payer_chart:
+    query: payers
+    type: bar
+    title: Share of IAP Revenue From Top Spenders
+    subtitle: Cumulative share of gross IAP spend, payers ranked by spend
+    x: payer_group
+    y: share
+    sort: {by: decile}
+    style: {orientation: vertical}
+  retention_chart:
+    query: retention
+    type: bar
+    title: 30-Day Retention by Acquisition Channel
+    subtitle: Played 30 or more days after registering; small samples
+    x: channel
+    y: retained_30d
+    tooltip: [players]
+  release_table:
+    query: releases
+    type: table
+    title: Release Health, 14 Days After Each Release
+    subtitle: Windows overlap when releases are close; few sessions make rates noisy
+rows:
+  - mau_chart
+  - title_revenue
+  - stream_chart
+  - cols: [payer_chart, retention_chart]
+  - release_table
